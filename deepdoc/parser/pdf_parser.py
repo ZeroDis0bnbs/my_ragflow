@@ -21,6 +21,11 @@ import random
 import re
 import sys
 import threading
+
+import base64
+from openai import OpenAI
+import fitz
+
 from collections import Counter, defaultdict
 from copy import deepcopy
 from io import BytesIO
@@ -41,6 +46,7 @@ from rag.app.picture import vision_llm_chunk as picture_vision_llm_chunk
 from rag.nlp import rag_tokenizer
 from rag.prompts.generator import vision_llm_describe_prompt
 from rag.settings import PARALLEL_DEVICES
+from rag.utils.storage_factory import STORAGE_IMPL
 
 LOCK_KEY_pdfplumber = "global_shared_lock_pdfplumber"
 if LOCK_KEY_pdfplumber not in sys.modules:
@@ -1398,6 +1404,498 @@ class VisionParser(RAGFlowPdfParser):
                 ))
         return all_docs, []
 
+
+class DeepseekOCRParser(RAGFlowPdfParser):
+    def __init__(self, vllm_url=None, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.vllm_url = vllm_url or "http://localhost:8010/v1"
+        self.config = kwargs.get("config", {})
+        self.client = OpenAI(
+            api_key="EMPTY",
+            base_url=self.vllm_url,
+            timeout=3600
+        )        
+
+    def pdf_to_images_high_quality(self, pdf_path, dpi=144, image_format="PNG"):
+        """
+        pdf2images
+        """
+        images = []
+        
+        if isinstance(pdf_path, str):
+            pdf_document = fitz.open(pdf_path)
+        else:
+            pdf_document = fitz.open("pdf", pdf_path)
+        
+        zoom = dpi / 72.0
+        matrix = fitz.Matrix(zoom, zoom)
+        
+        for page_num in range(pdf_document.page_count):
+            page = pdf_document[page_num]
+
+            pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+            Image.MAX_IMAGE_PIXELS = None
+
+            if image_format.upper() == "PNG":
+                img_data = pixmap.tobytes("png")
+                img = Image.open(BytesIO(img_data))
+            else:
+                img_data = pixmap.tobytes("png")
+                img = Image.open(BytesIO(img_data))
+                if img.mode in ('RGBA', 'LA'):
+                    background = Image.new('RGB', img.size, (255, 255, 255))
+                    background.paste(img, mask=img.split()[-1] if img.mode == 'RGBA' else None)
+                    img = background
+            
+            images.append(img)
+        
+        pdf_document.close()
+        return images
+
+    def __images__(self, fnm, zoomin=3, page_from=0, page_to=299, callback=None):
+        try:
+            dpi = self.config.get("dpi", 144)
+            self.page_images = self.pdf_to_images_high_quality(fnm, dpi=dpi)
+            self.total_page = len(self.page_images)
+        except Exception:
+            self.page_images = None
+            self.total_page = 0
+            logging.exception("DeepseekOCRParser __images__")
+
+    def image_to_base64(self, image):
+        buffered = BytesIO()
+        image.save(buffered, format="PNG")
+        img_str = base64.b64encode(buffered.getvalue()).decode()
+        return f"data:image/png;base64,{img_str}"
+
+    def process_single_image(self, image):
+        import time
+        """single image"""
+        try:
+            base64_image = self.image_to_base64(image)
+
+            prompt = self.config.get("PROMPT", "<image>\n<|grounding|>Convert the document to markdown.\n")
+            
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": base64_image
+                            }
+                        },
+                        {
+                            "type": "text", 
+                            "text": prompt
+                        }
+                    ]
+                }
+            ]
+            
+            start_time = time.time()
+            
+            response = self.client.chat.completions.create(
+                model="deepseek-ocr",
+                messages=messages,
+                max_tokens=self.config.get("max_tokens", 2048),
+                temperature=0.0,
+                extra_body={
+                    "skip_special_tokens": False,
+                    "vllm_xargs": {
+                        "ngram_size": 30,
+                        "window_size": 90,
+                        "whitelist_token_ids": [128821, 128822],
+                    },
+                },
+            )
+            
+            processing_time = time.time() - start_time
+            logging.info(f"OCR处理完成，耗时: {processing_time:.2f}s")
+            
+            # 提取响应内容
+            if response and response.choices:
+                return response.choices[0].message.content
+            else:
+                logging.warning("OCR API返回空响应")
+                return ""
+                
+        except Exception as e:
+            logging.error(f"处理单张图片时发生错误: {str(e)}")
+            return ""
+
+    def extract_figure_number(self, caption_text):
+        """
+        从标题文本中提取图序号，如 "Figure 1" -> "1", "Fig. 2" -> "2"
+        """
+        # 匹配 Figure 1, Fig. 2, 图 1 等模式
+        patterns = [
+            r'Figure\s+(\d+)',
+            r'Fig\.\s*(\d+)', 
+            r'图\s*(\d+)',
+            r'FIGURE\s+(\d+)'
+        ]
+        
+        for pattern in patterns:
+            match = re.search(pattern, caption_text, re.IGNORECASE)
+            if match:
+                return match.group(1)
+        return None
+
+    def associate_images_with_captions(self, matches, text):
+        """
+        建立图像区域和标题区域的关联关系
+        返回: dict，{图像索引: (标题文本, 图序号)}
+        """
+        image_caption_pairs = {}
+        
+        # 提取所有图像和标题的坐标信息
+        image_coords = []
+        caption_coords = []
+        caption_texts = []
+        
+        for match in matches:
+            result = self.extract_coordinates_from_match(match[0])
+            if not result:
+                continue
+                
+            label_type, coordinates_list = result
+            if label_type == 'image' and coordinates_list:
+                image_coords.append({
+                    'coords': coordinates_list[0],
+                    'match_text': match[0]
+                })
+            elif label_type == 'image_caption' and coordinates_list:
+                caption_coords.append({
+                    'coords': coordinates_list[0],
+                    'match_text': match[0]
+                })
+        
+        # 为每个标题区域提取后续的标题文本
+        for i, caption in enumerate(caption_coords):
+            # 找到标题标记后的文本（直到下一个标记或段落结束）
+            caption_start = text.find(caption['match_text']) + len(caption['match_text'])
+            # 查找下一个标记的开始位置
+            next_tag_start = text.find('<|ref|>', caption_start)
+            if next_tag_start == -1:
+                next_tag_start = len(text)
+            
+            caption_text = text[caption_start:next_tag_start].strip()
+            # 清理文本：移除多余空白和特殊字符
+            caption_text = re.sub(r'\s+', ' ', caption_text)
+            caption_texts.append(caption_text)
+        
+        # 基于空间位置关联图像和标题（标题通常在图像下方）
+        for img_idx, image in enumerate(image_coords):
+            img_cx = (image['coords'][0] + image['coords'][2]) / 2  # 图像中心x坐标
+            img_cy = image['coords'][3]  # 图像底部y坐标
+            
+            best_caption_idx = -1
+            min_distance = float('inf')
+            
+            for cap_idx, caption in enumerate(caption_coords):
+                cap_cx = (caption['coords'][0] + caption['coords'][2]) / 2  # 标题中心x坐标
+                cap_cy = caption['coords'][1]  # 标题顶部y坐标
+                
+                # 计算水平距离和垂直距离（标题应该在图像下方）
+                horizontal_distance = abs(img_cx - cap_cx)
+                vertical_distance = cap_cy - img_cy  # 正值表示标题在图像下方
+                
+                # 如果标题在图像下方且水平对齐，则认为是关联的
+                if vertical_distance > 0 and vertical_distance < 200:  # 限制最大垂直距离
+                    distance = horizontal_distance + vertical_distance * 0.5  # 垂直距离权重较低
+                    if distance < min_distance:
+                        min_distance = distance
+                        best_caption_idx = cap_idx
+            
+            if best_caption_idx != -1 and min_distance < 300:  # 距离阈值
+                figure_number = self.extract_figure_number(caption_texts[best_caption_idx])
+                image_caption_pairs[img_idx] = (caption_texts[best_caption_idx], figure_number)
+        
+        return image_caption_pairs
+
+    def crop_detected_images(self, image, matches_images, page_index, bucket, image_prefix="", image_caption_pairs=None):
+        """
+        裁剪PDF图片中识别出的图片区域，并使用关联的标题命名
+        """
+        if image_caption_pairs is None:
+            image_caption_pairs = {}
+            
+        cropped_images_count = 0
+        cropped_image_ids = []
+        image_id_mapping = {}  # 存储图像索引到image_id的映射
+        
+        image_width, image_height = image.size
+        
+        print(f"页面 {page_index + 1}: 发现 {len(matches_images)} 个图片区域")
+        
+        for img_idx, match_text in enumerate(matches_images):
+            try:
+                result = self.extract_coordinates_from_match(match_text)
+                if not result:
+                    continue
+                    
+                label_type, coordinates_list = result
+                
+                if label_type != 'image':
+                    continue
+                
+                # 处理每个坐标区域
+                for coord_idx, coordinates in enumerate(coordinates_list):
+                    if len(coordinates) != 4:
+                        continue
+                    
+                    # 转换归一化坐标到实际像素坐标
+                    x1, y1, x2, y2 = coordinates
+                    x1 = int(x1 / 999 * image_width)
+                    y1 = int(y1 / 999 * image_height)
+                    x2 = int(x2 / 999 * image_width)
+                    y2 = int(y2 / 999 * image_height)
+                    
+                    # 确保坐标在图像范围内
+                    x1 = max(0, min(x1, image_width))
+                    y1 = max(0, min(y1, image_height))
+                    x2 = max(0, min(x2, image_width))
+                    y2 = max(0, min(y2, image_height))
+                    
+                    if x2 <= x1 or y2 <= y1:
+                        print(f"页面 {page_index + 1} 区域 {img_idx + 1}: 无效的裁剪区域")
+                        continue
+                    
+                    # 执行图片裁剪
+                    cropped_image = image.crop((x1, y1, x2, y2))
+                    
+                    # 根据关联的标题生成文件名
+                    if img_idx in image_caption_pairs:
+                        caption_text, figure_number = image_caption_pairs[img_idx]
+                        if figure_number:
+                            # 使用图序号作为文件名，如 "Figure_1.jpg"
+                            filename = f"{image_prefix}page{page_index}_figure_{figure_number}.jpg"
+                        else:
+                            # 使用标题文本的简化版本
+                            safe_caption = re.sub(r'[^\w\s-]', '', caption_text[:30]).strip().replace(' ', '_')
+                            filename = f"{image_prefix}page{page_index}_{safe_caption}.jpg"
+                    else:
+                        # 没有关联标题，使用默认命名
+                        filename = f"{image_prefix}page{page_index}_image_{img_idx}_{coord_idx}.jpg"
+                    
+                    # 将图片保存到存储系统
+                    with BytesIO() as output_buffer:
+                        cropped_image.save(output_buffer, "JPEG", quality=95)
+                        output_buffer.seek(0)
+                        STORAGE_IMPL.put(bucket, filename, output_buffer.getvalue())
+                    
+                    # 生成图片ID
+                    image_id = f"{bucket}-{filename}"
+                    
+                    cropped_images_count += 1
+                    cropped_image_ids.append(image_id)
+                    image_id_mapping[img_idx] = image_id  # 保存映射关系
+                    
+                    print(f"✓ 页面 {page_index + 1}: 已裁剪图片 {filename}")
+                    
+            except Exception as e:
+                print(f"页面 {page_index + 1} 区域 {img_idx + 1} 裁剪失败: {e}")
+                continue
+        
+        return cropped_images_count, cropped_image_ids, image_id_mapping
+
+    def re_match(self, text):
+        pattern = r'(<\|ref\|>(.*?)<\|/ref\|><\|det\|>(.*?)<\|/det\|>)'
+        matches = re.findall(pattern, text, re.DOTALL)
+        mathes_image = []
+        mathes_other = []
+        for a_match in matches:
+            if '<|ref|>image<|/ref|>' in a_match[0]:
+                mathes_image.append(a_match[0])
+            else:
+                mathes_other.append(a_match[0])
+        return matches, mathes_image, mathes_other
+    
+    def extract_coordinates_from_match(self, match_text):
+        """
+        从匹配文本中提取坐标信息[1]
+        Args:
+            match_text: str，匹配文本，格式如：<|ref|>image<|/ref|><|det|>[[198, 88, 795, 288]]<|/det|>
+        Returns:
+            tuple: (label_type, coordinates_list) 或 None
+        """
+        try:
+            pattern = r'<\|ref\|>(.*?)<\|/ref\|><\|det\|>(.*?)<\|/det\|>'
+            match = re.search(pattern, match_text)
+            
+            if match:
+                label_type = match.group(1).strip()
+                coordinates_str = match.group(2)
+                
+                coordinates_list = eval(coordinates_str)
+                return (label_type, coordinates_list)
+        except Exception as e:
+            print(f"解析坐标时出错: {e}")
+            return None
+
+    def process_text_with_figure_references(self, text, matches, image_id_mapping, image_caption_pairs):
+        """
+        处理文本，将图像引用替换为Markdown图片标识
+        """
+        # 首先替换图像区域的标记
+        for img_idx, match_text in enumerate(matches['images']):
+            if img_idx in image_id_mapping:
+                image_id = image_id_mapping[img_idx]
+                # 使用正确的Markdown图片语法
+                text = text.replace(match_text, f'![image]({image_id})\n\n')
+            else:
+                text = text.replace(match_text, '')
+        
+        # 处理文本中的图像引用（如 "Figure 2"）
+        for img_idx, (caption_text, figure_number) in image_caption_pairs.items():
+            if figure_number and img_idx in image_id_mapping:
+                image_id = image_id_mapping[img_idx]
+                
+                # 创建多种可能的引用模式
+                patterns = [
+                    f'Figure {figure_number}',
+                    f'Fig\. {figure_number}',
+                    f'FIG\. {figure_number}',
+                    f'图 {figure_number}'
+                ]
+                
+                # 为每种模式创建替换文本
+                for pattern in patterns:
+                    if pattern in text:
+                        # 在引用后插入Markdown图片标识
+                        replacement = f'{pattern} ![image]({image_id})\n'
+                        text = text.replace(pattern, replacement)
+        
+        # 清理其他标记
+        for match_text in matches['other']:
+            text = text.replace(match_text, '')
+        
+        # 清理特殊字符和多余空行
+        text = text.replace('\\coloneqq', ':=').replace('\\eqqcolon', '=:')
+        text = re.sub(r'\n\n\n+', '\n\n', text)
+        
+        return text
+
+    def __call__(self, filename, from_page=0, to_page=100000, **kwargs):
+        callback = kwargs.get("callback", lambda prog, msg: None)
+        self.config.update(kwargs.get("parser_config", {}))
+        
+        bucket = kwargs.get("tenant_id", "default-bucket")
+        image_prefix = kwargs.get("kb_id", "")
+        
+        self.__images__(fnm=filename, page_from=from_page, page_to=to_page, callback=callback)
+
+        total_pdf_pages = self.total_page
+        start_page = max(0, from_page)
+        end_page = min(to_page, total_pdf_pages)
+
+        all_docs = []
+        # 存储所有页面的数据，用于后续统一处理
+        page_data_list = []
+        # 全局的图序号到图像ID的映射
+        global_figure_to_image_id = {}
+
+        # 第一遍：处理所有页面，收集图像和标题信息
+        for idx, img in enumerate(self.page_images or []):
+            pdf_page_num = idx
+            if pdf_page_num < start_page or pdf_page_num >= end_page:
+                continue
+
+            text = self.process_single_image(img)
+            
+            # 使用新的解析方法获取所有匹配
+            matches = list(re.finditer(r'(<\|ref\|>(.*?)<\|/ref\|><\|det\|>(.*?)<\|/det\|>)', text, re.DOTALL))
+            matches_images = [match.group(0) for match in matches if 'image' in match.group(0) and 'image_caption' not in match.group(0)]
+            matches_other = [match.group(0) for match in matches if match.group(0) not in matches_images]
+            
+            # 建立图像-标题关联
+            image_caption_pairs = self.associate_images_with_captions(matches, text)
+            
+            # 裁剪图像并获取映射关系
+            cropped_count, cropped_image_ids, image_id_mapping = self.crop_detected_images(
+                img, matches_images, idx, bucket, image_prefix, image_caption_pairs
+            )
+            
+            # 更新全局映射：将图序号映射到图像ID
+            for img_idx, (caption_text, figure_number) in image_caption_pairs.items():
+                if figure_number and img_idx in image_id_mapping:
+                    image_id = image_id_mapping[img_idx]
+                    global_figure_to_image_id[figure_number] = image_id
+            
+            # 先处理图像区域的标记（不处理文本中的Figure引用）
+            for img_idx, match_text in enumerate(matches_images):
+                if img_idx in image_id_mapping:
+                    image_id = image_id_mapping[img_idx]
+                    text = text.replace(match_text, f'![image]({image_id})\n\n')
+                else:
+                    text = text.replace(match_text, '')
+            
+            # 清理其他标记
+            for match_text in matches_other:
+                text = text.replace(match_text, '')
+            
+            # 保存页面数据，供第二遍处理使用
+            page_data = {
+                'page_index': idx,
+                'original_text': text,  # 已经处理了图像区域标记的文本
+                'image_id_mapping': image_id_mapping,
+                'image_caption_pairs': image_caption_pairs,
+                'image_size': img.size
+            }
+            page_data_list.append(page_data)
+
+            if callback:
+                callback(idx * 1.0 / len(self.page_images), f"Processed: {idx + 1}/{len(self.page_images)}")
+
+        # 第二遍：统一处理所有页面的文本中的图像引用
+        for page_data in page_data_list:
+            text = page_data['original_text']
+            idx = page_data['page_index']
+            
+            # 使用全局映射处理文本中的图像引用（如 "Figure 2"）
+            text = self.process_text_with_figure_references_global(text, global_figure_to_image_id)
+            
+            # 清理特殊字符和多余空行
+            text = text.replace('\\coloneqq', ':=').replace('\\eqqcolon', '=:')
+            text = re.sub(r'\n\n\n+', '\n\n', text)
+            
+            if text:
+                width, height = page_data['image_size']
+                all_docs.append((
+                    text,
+                    f"@@{idx + 1}\t{0.0:.1f}\t{width:.1f}\t{0.0:.1f}\t{height:.1f}##"
+                ))
+        
+        return all_docs, []
+
+    def process_text_with_figure_references_global(self, text, global_figure_to_image_id):
+        """
+        使用全局映射处理文本中的图像引用
+        """
+        # 处理所有可能的图序号模式
+        for figure_number, image_id in global_figure_to_image_id.items():
+            # 创建多种可能的引用模式
+            patterns = [
+                f'Figure {figure_number}',
+                f'Fig\. {figure_number}', 
+                f'FIG\. {figure_number}',
+                f'图 {figure_number}',
+                f'Figure{figure_number}',  # 无空格情况
+                f'Fig\.{figure_number}',
+            ]
+            
+            # 为每种模式创建替换文本
+            for pattern in patterns:
+                # 使用正则表达式确保匹配完整的单词边界
+                pattern_with_boundary = r'\b' + re.escape(pattern) + r'\b'
+                if re.search(pattern_with_boundary, text):
+                    # 在引用后插入Markdown图片标识
+                    replacement = f'{pattern} ![image]({image_id})'
+                    text = re.sub(pattern_with_boundary, replacement, text)
+        
+        return text
 
 if __name__ == "__main__":
     pass

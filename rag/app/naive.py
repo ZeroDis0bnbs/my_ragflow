@@ -33,7 +33,7 @@ from api.db.services.llm_service import LLMBundle
 from api.utils.file_utils import extract_embed_file
 from deepdoc.parser import DocxParser, ExcelParser, HtmlParser, JsonParser, MarkdownElementExtractor, MarkdownParser, PdfParser, TxtParser
 from deepdoc.parser.figure_parser import VisionFigureParser,vision_figure_parser_docx_wrapper,vision_figure_parser_pdf_wrapper
-from deepdoc.parser.pdf_parser import PlainParser, VisionParser
+from deepdoc.parser.pdf_parser import PlainParser, VisionParser, DeepseekOCRParser
 from deepdoc.parser.mineru_parser import MinerUParser
 from deepdoc.parser.docling_parser import DoclingParser
 from deepdoc.parser.tcadp_parser import TCADPParser
@@ -567,6 +567,13 @@ def chunk(filename, binary=None, from_page=0, to_page=100000,
                 file_type="PDF"
             )
             parser_config["chunk_token_num"] = 0
+            callback(0.8, "Finish parsing.")
+        elif layout_recognizer == "deepseek-ocr___VLLM@VLLM":
+            # 使用DeepseekOCRParser解析PDF
+            pdf_parser = DeepseekOCRParser(**kwargs)
+            sections, tables = pdf_parser(filename if not binary else binary, from_page=from_page, to_page=to_page, callback=callback, **kwargs)
+            res = tokenize_table(tables, doc, is_english)
+            
             callback(0.8, "Finish parsing.")
         else:
             if layout_recognizer == "Plain Text":

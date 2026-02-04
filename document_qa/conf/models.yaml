@@ -1,0 +1,15 @@
+default_model: "qwen-vl-default"
+
+models:
+  qwen-vl-default:
+    display_name: "Qwen2.5-VL (默认)"       # 前端显示的名称
+    class_key: "vllm_api_service"       # 对应实现类的注册键
+    config:
+      api_url: "http://localhost:8021/v1"
+      model_name_on_vllm: "Qwen2.5-VL"
+  # deepseek-ocr:
+  #   display_name: "Deepseek-OCR"
+  #   class_key: "vllm_api_service"
+  #   config:
+  #     api_url: "http://localhost:8010/v1"
+  #     model_name_on_vllm: "deepseek-ocr"
